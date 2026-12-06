@@ -18,7 +18,7 @@ import (
 const usage = `usage:
     %[1]s [<file> [<file>...]]
     %[2]s -r <directory> [<directory>...]
-    %[2]s <host>[:<port>]
+    %[2]s [--audit] <host>[:<port>]
     %[2]s --version
     %[2]s --help
 `
@@ -29,6 +29,7 @@ func main() {
 		_, _ = fmt.Fprintf(os.Stderr, "%s\n", fmt.Sprintf(usage, argv0, strings.Repeat(" ", len(argv0))))
 	}
 
+	audit := flag.Bool("audit", false, "audit host")
 	recursive := flag.Bool("r", false, "recursive")
 	version := flag.Bool("version", false, "print version")
 	flag.Parse()
@@ -45,9 +46,11 @@ func main() {
 			inspectStdin()
 		} else if *recursive {
 			inspectFileOrDirectory(target, *recursive)
+		} else if *audit {
+			inspectHost(target, *audit)
 		} else if maybeHost(target) {
 			if errors.Is(err, os.ErrNotExist) {
-				inspectHost(target)
+				inspectHost(target, *audit)
 			} else if err != nil {
 				inspectFileOrDirectory(target, *recursive)
 			} else {
@@ -137,7 +140,15 @@ func inspectFile(filePath string) {
 	printInfo(info, 0)
 }
 
-func inspectHost(addr string) {
+func inspectHost(addr string, audit bool) {
+	if audit {
+		results, err := host.Audit(addr)
+		if err != nil {
+			log.Printf("error interrogating host %q: %v", addr, err)
+		}
+		printInfo(results, 0)
+		return
+	}
 	info, err := host.Inspect(addr)
 	if err != nil {
 		log.Printf("error interrogating host %q: %v", addr, err)

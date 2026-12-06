@@ -1,65 +1,119 @@
 package host
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/tls"
+	"crypto/x509"
 	"fmt"
 	"net"
-	"slices"
 	"strings"
 
 	"github.com/edutko/decipher/internal/file"
 	"github.com/edutko/decipher/internal/names"
 )
 
-func Inspect(addr string) (file.Info, error) {
-	host, _, err := net.SplitHostPort(addr)
-	if err != nil {
-		addr = net.JoinHostPort(addr, "443")
-		host, _, err = net.SplitHostPort(addr)
-		if err != nil {
-			return file.Info{}, err
-		}
-	}
-
+func Audit(addr string) (file.Info, error) {
 	info := file.Info{
 		Description: addr,
 	}
 
-	ip, cs, err := connect(addr, host, 0, nil, nil)
+	hi, err := interrogateHost(addr)
 	if err != nil {
 		return info, err
 	}
 
-	info.Attributes = append(info.Attributes, file.Attribute{"IP address", ip.String()})
-	info.Attributes = append(info.Attributes, file.Attribute{"Server name", cs.ServerName})
+	for _, v := range []uint16{tls.VersionSSL30, tls.VersionTLS10, tls.VersionTLS11} {
+		if hi.TLS.TLSVersions[v] {
+			info.Attributes = append(info.Attributes, file.Attribute{Name: tls.VersionName(v), Value: "❌ enabled"})
+		}
+	}
+	if hi.TLS.TLSVersions[tls.VersionTLS12] {
+		info.Attributes = append(info.Attributes, file.Attribute{Name: tls.VersionName(tls.VersionTLS12), Value: "⚠️ enabled"})
+	}
+	if hi.TLS.TLSVersions[tls.VersionTLS13] {
+		info.Attributes = append(info.Attributes, file.Attribute{Name: tls.VersionName(tls.VersionTLS13), Value: "✅ enabled"})
+		anyPQC := false
+		for _, g := range pqcGroups {
+			if hi.TLS.KexGroups[g] {
+				info.Attributes = append(info.Attributes, file.Attribute{Name: groupName(g), Value: "✅ enabled"})
+				anyPQC = true
+			}
+		}
+		if !anyPQC {
+			info.Attributes = append(info.Attributes, file.Attribute{Name: "PQC KEX groups", Value: "⚠️ none"})
+		}
+	}
+
+	anyECC256 := false
+	for _, cert := range hi.TLS.Certificates {
+		if cert.IsCA {
+			switch cert.PublicKeyAlgorithm {
+			case x509.DSA:
+				info.Attributes = append(info.Attributes, file.Attribute{Name: cert.Subject.CommonName, Value: "❌ " + names.DSA})
+			case x509.Ed25519:
+				info.Attributes = append(info.Attributes, file.Attribute{Name: cert.Subject.CommonName, Value: "❌ " + names.Ed25519})
+				anyECC256 = true
+			case x509.ECDSA:
+				if pk, ok := cert.PublicKey.(*ecdsa.PublicKey); ok {
+					if pk.Curve == elliptic.P256() {
+						info.Attributes = append(info.Attributes, file.Attribute{Name: cert.Subject.CommonName, Value: "❌ " + names.ECDSA + " " + names.Secp256r1})
+						anyECC256 = true
+					}
+				}
+			}
+		} else {
+			switch cert.PublicKeyAlgorithm {
+			case x509.DSA:
+				info.Attributes = append(info.Attributes, file.Attribute{Name: "Server certificate", Value: "❌ " + names.DSA})
+			case x509.Ed25519:
+				info.Attributes = append(info.Attributes, file.Attribute{Name: "Server certificate", Value: "⚠️ " + names.Ed25519})
+				anyECC256 = true
+			case x509.ECDSA:
+				if pk, ok := cert.PublicKey.(*ecdsa.PublicKey); ok {
+					if pk.Curve == elliptic.P256() {
+						info.Attributes = append(info.Attributes, file.Attribute{Name: "Server certificate", Value: "⚠️ " + names.ECDSA + " " + names.Secp256r1})
+						anyECC256 = true
+					}
+				}
+			}
+		}
+	}
+	if !anyECC256 {
+		info.Attributes = append(info.Attributes, file.Attribute{Name: "Certificate chain", Value: "✅ no 256-bit ECC certs"})
+	}
+
+	return info, nil
+}
+
+func Inspect(addr string) (file.Info, error) {
+	info := file.Info{
+		Description: addr,
+	}
+
+	hi, err := interrogateHost(addr)
+	if err != nil {
+		return info, err
+	}
+
+	info.Attributes = append(info.Attributes, file.Attribute{"IP address", hi.IPAddress.String()})
+	info.Attributes = append(info.Attributes, file.Attribute{"Server name", hi.TLS.ServerName})
 
 	var tlsVersions []string
-	supportedTLSVersions := getSupportedTLSVersions(addr, host)
-	for _, v := range supportedTLSVersions {
+	for v := range hi.TLS.TLSVersions {
 		tlsVersions = append(tlsVersions, tls.VersionName(v))
 	}
 	info.Attributes = append(info.Attributes, file.Attribute{"Protocol versions", strings.Join(tlsVersions, ", ")})
-	info.Attributes = append(info.Attributes, file.Attribute{"Cipher suite", tls.CipherSuiteName(cs.CipherSuite)})
+	info.Attributes = append(info.Attributes, file.Attribute{"Cipher suite", tls.CipherSuiteName(hi.TLS.PreferredCipherSuite)})
 
-	groupMap := make(map[tls.CurveID]bool)
-	if slices.Contains(supportedTLSVersions, tls.VersionTLS12) {
-		for _, c := range getSupportedGroups(addr, host, tls.VersionTLS12) {
-			groupMap[c] = true
-		}
-	}
-	if slices.Contains(supportedTLSVersions, tls.VersionTLS13) {
-		for _, c := range getSupportedGroups(addr, host, tls.VersionTLS13) {
-			groupMap[c] = true
-		}
-	}
 	var groupNames []string
-	for id := range groupMap {
+	for id := range hi.TLS.KexGroups {
 		groupNames = append(groupNames, groupName(id))
 	}
 	info.Attributes = append(info.Attributes, file.Attribute{"Key exchange groups", strings.Join(groupNames, ", ")})
 
-	for _, cert := range cs.PeerCertificates {
-		if certInfo, err := file.GetCertificateInfo(cert); err == nil {
+	for _, cert := range hi.TLS.Certificates {
+		if certInfo, err := file.GetCertificateInfo(&cert); err == nil {
 			info.Children = append(info.Children, certInfo)
 		}
 	}
@@ -67,17 +121,54 @@ func Inspect(addr string) (file.Info, error) {
 	return info, nil
 }
 
-func getSupportedTLSVersions(addr, host string) []uint16 {
-	var supported []uint16
+func interrogateHost(addr string) (hostInfo, error) {
+	var hInfo hostInfo
 
-	// TODO: check for SSL 3.0
-	for _, v := range []uint16{tls.VersionSSL30, tls.VersionTLS10, tls.VersionTLS11, tls.VersionTLS12, tls.VersionTLS13} {
-		_, _, err := connect(addr, host, v, nil, nil)
-		if err == nil {
-			supported = append(supported, v)
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		addr = net.JoinHostPort(addr, "443")
+		host, _, err = net.SplitHostPort(addr)
+		if err != nil {
+			return hInfo, err
 		}
 	}
 
+	ip, cs, err := connect(addr, host, 0, nil, nil)
+	if err != nil {
+		return hInfo, err
+	}
+
+	hInfo.IPAddress = ip
+	hInfo.TLS.TLSVersions = getSupportedTLSVersions(addr, host)
+	hInfo.TLS.PreferredCipherSuite = cs.CipherSuite
+
+	hInfo.TLS.KexGroups = make(map[tls.CurveID]bool)
+	if hInfo.TLS.TLSVersions[tls.VersionTLS12] {
+		for _, c := range getSupportedGroups(addr, host, tls.VersionTLS12) {
+			hInfo.TLS.KexGroups[c] = true
+		}
+	}
+	if hInfo.TLS.TLSVersions[tls.VersionTLS13] {
+		for _, c := range getSupportedGroups(addr, host, tls.VersionTLS13) {
+			hInfo.TLS.KexGroups[c] = true
+		}
+	}
+
+	for _, cert := range cs.PeerCertificates {
+		hInfo.TLS.Certificates = append(hInfo.TLS.Certificates, *cert)
+	}
+
+	return hInfo, nil
+}
+
+func getSupportedTLSVersions(addr, host string) map[uint16]bool {
+	supported := make(map[uint16]bool)
+	for _, v := range []uint16{tls.VersionSSL30, tls.VersionTLS10, tls.VersionTLS11, tls.VersionTLS12, tls.VersionTLS13} {
+		_, _, err := connect(addr, host, v, nil, nil)
+		if err == nil {
+			supported[v] = true
+		}
+	}
 	return supported
 }
 
@@ -135,7 +226,7 @@ func allTLS12Curves() []tls.CurveID {
 }
 
 func allTLS13Groups() []tls.CurveID {
-	return []tls.CurveID{
+	return append([]tls.CurveID{
 		tls.X25519,
 		tls.CurveP256,
 		tls.CurveP384,
@@ -145,13 +236,16 @@ func allTLS13Groups() []tls.CurveID {
 		ffdhe4096,
 		ffdhe6144,
 		ffdhe8192,
-		tls.SecP256r1MLKEM768,
-		tls.X25519MLKEM768,
-		tls.SecP384r1MLKEM1024,
-		mlkem512,
-		mlkem768,
-		mlkem1024,
-	}
+	}, pqcGroups...)
+}
+
+var pqcGroups = []tls.CurveID{
+	tls.SecP256r1MLKEM768,
+	tls.X25519MLKEM768,
+	tls.SecP384r1MLKEM1024,
+	mlkem512,
+	mlkem768,
+	tls.MLKEM1024,
 }
 
 func allSuites() []uint16 {
@@ -217,3 +311,14 @@ const (
 	mlkem768  = tls.CurveID(513)
 	mlkem1024 = tls.CurveID(514)
 )
+
+type hostInfo struct {
+	IPAddress net.Addr
+	TLS       struct {
+		ServerName           string
+		TLSVersions          map[uint16]bool
+		PreferredCipherSuite uint16
+		KexGroups            map[tls.CurveID]bool
+		Certificates         []x509.Certificate
+	}
+}
